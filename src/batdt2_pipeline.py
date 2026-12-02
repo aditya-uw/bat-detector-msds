@@ -1084,30 +1084,31 @@ def run_pipeline_for_session_with_df(cfg):
     if (cfg['generate_fig']):
         data_params['resample_in_min'] = 30
         data_params['resample_tag'] = f"{data_params['resample_in_min']}min"
-        data_params['detection_threshold_for_activity'] = 0.35
-        for snr in [3, 7]:
-            data_params['SNR_threshold_for_activity'] = snr
-            construct_activity_arr(cfg, data_params)
-            for group in ['', 'LF', 'HF']:
-                for cfg['METRIC'] in ['CALLRATE', 'BOUTTIMEPERCENTAGE', 'ACTIVITYINDEX']:
-                    cfg['METRIC_TAG'] = METRIC_TAGS[cfg['METRIC']]
-                    cfg['COL_TAG'] = COLNAME_TAGS[cfg['METRIC']]
-                    cfg['UPPER_LIM'] = PLOT_UPPER_LIM[cfg['METRIC']]
-                    activity_df = shape_activity_array_into_grid(cfg, data_params, group)
-                    plot_activity_grid(activity_df, cfg, data_params, group, save=True)
-                    if data_params["site"] != "(Site not found in Field Records)":
-                        year = '2026'
-                        data_params['selection_of_dates'] = f'recover-{year}*'
-                        cumulative_activity_df = construct_cumulative_activity(data_params, cfg, group)
-                        data_params['show_PST'] = False
-                        data_params['UPPER_LIM'] = cfg['UPPER_LIM']
-                        data_params['METRIC_TAG'] = cfg['METRIC_TAG']
-                        data_params['METRIC'] = cfg['METRIC']
-                        plot_cumulative_activity(cumulative_activity_df, data_params, group)
+        for det_thresh in [0.35, 0.5]:
+            data_params['detection_threshold_for_activity'] = det_thresh
+            for snr in [3, 7]:
+                data_params['SNR_threshold_for_activity'] = snr
+                construct_activity_arr(cfg, data_params)
+                for group in ['', 'LF', 'HF']:
+                    for cfg['METRIC'] in ['CALLRATE', 'BOUTTIMEPERCENTAGE', 'ACTIVITYINDEX']:
+                        cfg['METRIC_TAG'] = METRIC_TAGS[cfg['METRIC']]
+                        cfg['COL_TAG'] = COLNAME_TAGS[cfg['METRIC']]
+                        cfg['UPPER_LIM'] = PLOT_UPPER_LIM[cfg['METRIC']]
+                        activity_df = shape_activity_array_into_grid(cfg, data_params, group)
+                        plot_activity_grid(activity_df, cfg, data_params, group, save=True)
+                        if data_params["site"] != "(Site not found in Field Records)":
+                            year = '2026'
+                            data_params['selection_of_dates'] = f'recover-{year}*'
+                            cumulative_activity_df = construct_cumulative_activity(data_params, cfg, group)
+                            data_params['show_PST'] = False
+                            data_params['UPPER_LIM'] = cfg['UPPER_LIM']
+                            data_params['METRIC_TAG'] = cfg['METRIC_TAG']
+                            data_params['METRIC'] = cfg['METRIC']
+                            plot_cumulative_activity(cumulative_activity_df, data_params, group)
 
     return bd_preds
 
-def get_params_relevant_to_data(cfg, data_drive_num=8):
+def get_params_relevant_to_data(cfg, data_drive_num=9):
     data_params = dict()
     data_params['recover_folder'] = cfg['recover_folder']
     data_params['current_year_recovery'] = data_params['recover_folder'][8:12]
@@ -1118,7 +1119,7 @@ def get_params_relevant_to_data(cfg, data_drive_num=8):
     data_params["audiomoth_folder"] = get_sd_card_folder(cfg['sd_unit'])
     print(f"Searching for files from {cfg['recover_folder']} and {data_params['audiomoth_folder']}")
 
-    cur_data_records = dd.read_csv(f'{Path(__file__).parent}/../output_dir/ubna_data_0{data_drive_num}_collected_audio_records.csv', dtype=str).compute()
+    cur_data_records = dd.read_csv(f'{Path(__file__).parent}/../output_dir/ubna_data_{int(data_drive_num):02d}_collected_audio_records.csv', dtype=str).compute()
     if 'Unnamed: 0' in cur_data_records.columns:
         cur_data_records.drop(columns='Unnamed: 0', inplace=True)
     cur_data_records["datetime_UTC"] = pd.DatetimeIndex(cur_data_records["datetime_UTC"])
