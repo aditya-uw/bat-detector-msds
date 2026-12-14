@@ -152,3 +152,6 @@ daily_notebooks
 
 # Local planning notes
 docs/
+
+# LLM working notes (local only)
+LLM_docs/
