@@ -22,6 +22,7 @@ from models.bat_call_detector.model_detector import BatCallDetector
 from utils.utils import convert_df_ravenpro
 
 import bout.assembly as bt
+from file_dealer import get_related_field_records
 
 # BatDetect2 settings used when generating detections (bd2__*.csv). Detections below this probability are not saved.
 # Separate from the activity/plot thresholds (0.35 / 0.5 and SNR 3 / 7 dB) in run_pipeline_for_session_with_df.
@@ -1180,6 +1181,67 @@ def run_pipeline_for_session_with_df(cfg):
 
     return bd_preds
 
+def read_schedule_from_field_records(recover_folder, sd_unit):
+    """ON/OFF seconds for this recovery + SD card from ../ubna-field/field_records/ubna_YYYY.csv, or None if not found."""
+    try:
+        df_fr = get_related_field_records(recover_folder.split('-')[1][:8])
+    except Exception as error:
+        print(f"Could not read field records for {recover_folder}: {error}")
+        return None
+    if df_fr.empty or 'ON (secs)' not in df_fr.columns:
+        return None
+    rows = df_fr[(df_fr['Upload folder name'] == recover_folder) & (df_fr['SD card #'] == str(sd_unit).zfill(3))]
+    schedules = set()
+    for on_secs, off_secs in zip(rows['ON (secs)'], rows['OFF (secs)']):
+        try:
+            schedules.add((int(float(on_secs)), int(float(off_secs))))
+        except ValueError:
+            continue
+    if len(schedules) > 1:
+        raise ValueError(f"Field records list more than one ON/OFF schedule for {recover_folder} SD {sd_unit}: {sorted(schedules)}")
+    return schedules.pop() if schedules else None
+
+def read_schedule_from_config(audio_dir):
+    """ON/OFF seconds from the AudioMoth's CONFIG.TXT in audio_dir, or None if missing or unreadable."""
+    config_path = Path(audio_dir) / 'CONFIG.TXT'
+    if not config_path.is_file():
+        return None
+    config_details = pd.read_csv(config_path, header=0, index_col=0, sep=" : ", engine='python').transpose()
+    config_details.columns = config_details.columns.str.strip()
+    try:
+        on_secs = int(float(str(config_details['Recording duration (s)'].values[0]).strip()))
+        off_secs = int(float(str(config_details['Sleep duration (s)'].values[0]).strip()))
+    except (KeyError, ValueError):
+        return None
+    return (on_secs, off_secs)
+
+def set_recording_schedule(cfg, recover_folder, sd_unit, audio_dir):
+    """
+    Sets cfg['duration'] (seconds ON) and cfg['cycle_length'] (ON + OFF) when they weren't given on the command line.
+    Uses the field records and the SD card's CONFIG.TXT; stops if they disagree or neither has the schedule.
+    """
+    if cfg.get('duration') is not None and cfg.get('cycle_length') is not None:
+        print(f"Using recording schedule from arguments: ON {cfg['duration']} s, cycle {cfg['cycle_length']} s")
+        return
+    from_field_records = read_schedule_from_field_records(recover_folder, sd_unit)
+    from_config = read_schedule_from_config(audio_dir)
+    if from_field_records and from_config and from_field_records != from_config:
+        raise ValueError(f"ON/OFF schedule for {recover_folder} SD {sd_unit} differs between field records "
+                         f"(ON {from_field_records[0]} s, OFF {from_field_records[1]} s) and {Path(audio_dir) / 'CONFIG.TXT'} "
+                         f"(ON {from_config[0]} s, OFF {from_config[1]} s). Fix the records or pass --duration and --cycle_length.")
+    schedule = from_field_records or from_config
+    if schedule is None:
+        raise ValueError(f"No ON/OFF schedule found for {recover_folder} SD {sd_unit} in the field records or CONFIG.TXT. "
+                         f"Pass --duration and --cycle_length.")
+    sources = [name for name, found in [("field records", from_field_records), ("CONFIG.TXT", from_config)] if found]
+    on_secs, off_secs = schedule
+    if cfg.get('duration') is None:
+        cfg['duration'] = on_secs
+    if cfg.get('cycle_length') is None:
+        cfg['cycle_length'] = on_secs + off_secs
+    print(f"Recording schedule for {recover_folder} SD {sd_unit}: ON {on_secs} s, OFF {off_secs} s "
+          f"(from {' and '.join(sources)}) -> duration {cfg['duration']} s, cycle length {cfg['cycle_length']} s")
+
 def get_params_relevant_to_data(cfg, data_drive_num=9):
     data_params = dict()
     data_params['recover_folder'] = cfg['recover_folder']
@@ -1200,6 +1262,11 @@ def get_params_relevant_to_data(cfg, data_drive_num=9):
     cur_data_records["datetime_UTC"] = pd.DatetimeIndex(cur_data_records["datetime_UTC"])
     cur_data_records.set_index("datetime_UTC", inplace=True) 
     
+    # Learn ON/OFF from the field records (checked against CONFIG.TXT) unless --duration/--cycle_length were given
+    session_files = cur_data_records[(cur_data_records["recover_folder"] == data_params['recover_folder'])
+                                     & (cur_data_records["sd_card_num"] == cfg["sd_unit"])]
+    audio_dir = Path(session_files['file_path'].values[0]).parent if not session_files.empty else Path('.')
+    set_recording_schedule(cfg, data_params['recover_folder'], cfg['sd_unit'], audio_dir)
     files_from_deployment_session = filter_df_with_deployment_session(cur_data_records, data_params['recover_folder'], cfg)
     site_name = files_from_deployment_session["site_name"].values[0]
     data_params["site"] = site_name
@@ -1331,14 +1398,14 @@ def parse_args():
     parser.add_argument(
         "--duration",
         type=int,
-        help="The length of audio files we want to select",
-        default=1795
+        help="Seconds of audio recorded per cycle (AudioMoth ON time). For --recover_folder/--sd_unit runs, read from the field records if not given; otherwise defaults to 1795",
+        default=None
     )
     parser.add_argument(
         "--cycle_length",
         type=int,
-        help="The time between each file",
-        default=1800
+        help="Seconds between file starts (ON + OFF). For --recover_folder/--sd_unit runs, read from the field records if not given; otherwise defaults to 1800",
+        default=None
     )
     parser.add_argument(
         "--output_directory",
@@ -1434,4 +1501,7 @@ if __name__ == "__main__":
         run_pipeline_for_session_with_df(cfg)
 
     if cfg['site']!="none" and cfg["year"]!="none" and cfg["month"]!="none":
+        # Location-year-month mode keeps the 2022 defaults when --duration/--cycle_length aren't given
+        cfg['duration'] = cfg['duration'] if cfg['duration'] is not None else 1795
+        cfg['cycle_length'] = cfg['cycle_length'] if cfg['cycle_length'] is not None else 1800
         run_pipeline_for_individual_files_with_df(cfg)
