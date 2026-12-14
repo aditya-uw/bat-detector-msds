@@ -617,6 +617,81 @@ def get_ai_per_file_from_freq_group_df(valid_df, data_params):
 def get_activity_index_per_time_on_index(num_blocks_presence, data_params):
     return 100*(num_blocks_presence / (data_params["time_on_in_secs"] / (data_params["index_time_block_in_secs"])))
 
+def get_recording_pieces(file_starts, file_duration_secs, bin_minutes):
+    """
+    Splits each recorded file into pieces at the plot's time-bin boundaries (e.g. every 30 min from midnight UTC).
+    A 5-min file inside one bin is a single piece; a 50-min file starting at :00 becomes a 30-min piece (:00-:30)
+    and a 20-min piece (:30-:50). Activity metrics are computed per piece and normalized by the piece's recorded
+    seconds, so they are correct for any ON/OFF schedule.
+    Returns a DataFrame indexed by piece start time with columns file_start and recorded_secs.
+    """
+    rows = []
+    bin_length = pd.Timedelta(minutes=bin_minutes)
+    for file_start in sorted(pd.DatetimeIndex(file_starts)):
+        file_end = file_start + pd.Timedelta(seconds=file_duration_secs)
+        piece_start = file_start
+        while piece_start < file_end:
+            piece_end = min(file_end, piece_start.floor(bin_length) + bin_length)
+            rows.append((piece_start, file_start, (piece_end - piece_start).total_seconds()))
+            piece_start = piece_end
+    pieces = pd.DataFrame(rows, columns=['piece_start', 'file_start', 'recorded_secs'])
+    return pieces.set_index('piece_start')
+
+def assign_times_to_pieces(times, pieces):
+    """
+    Returns, for each time, the start of the piece it falls in (the last piece starting at or before it).
+    Times before the first piece get NaT. The result has one entry per input time, in the same order.
+    """
+    times = pd.DatetimeIndex(times)
+    piece_starts = pieces.index
+    positions = piece_starts.searchsorted(times, side='right') - 1
+    assigned = pd.Series(pd.NaT, index=np.arange(len(times)), dtype='datetime64[ns]')
+    valid = positions >= 0
+    assigned[valid] = piece_starts[positions[valid]]
+    return assigned
+
+def get_callrate_per_piece(freq_group_df, pieces):
+    """Calls per recorded minute in each piece."""
+    call_times = (pd.to_datetime(freq_group_df['input_file'], format="%Y%m%d_%H%M%S", exact=False)
+                  + pd.to_timedelta(freq_group_df['start_time'].values.astype('float64'), unit='s'))
+    calls_per_piece = assign_times_to_pieces(call_times, pieces).value_counts()
+    calls_per_piece = calls_per_piece.reindex(pieces.index, fill_value=0)
+    return calls_per_piece / (pieces['recorded_secs'] / 60)
+
+def get_btp_per_piece(valid_df, data_params, pieces):
+    """
+    Percentage of each piece's recorded seconds that falls inside bouts. Each bout's seconds are split across the
+    pieces it overlaps, so a bout crossing a bin boundary in a long recording is counted in both bins.
+    """
+    empty_btp = pd.Series(0.0, index=pieces.index)
+    if valid_df.empty:
+        return empty_btp
+    bout_params = get_site_bout_params(data_params)
+    batdetect2_preds_with_bouttags = bt.classify_bouts_in_detector_preds_for_freqgroups(valid_df, bout_params)
+    bout_metrics = bt.construct_bout_metrics_from_location_df_for_freqgroups(batdetect2_preds_with_bouttags)
+    if bout_metrics.empty:
+        return empty_btp
+    piece_starts = pieces.index.values.astype('datetime64[ns]').astype('int64')
+    piece_ends = piece_starts + (pieces['recorded_secs'].values * 1e9).astype('int64')
+    bout_starts = pd.DatetimeIndex(bout_metrics['start_time_of_bout']).values.astype('datetime64[ns]').astype('int64')
+    bout_ends = pd.DatetimeIndex(bout_metrics['end_time_of_bout']).values.astype('datetime64[ns]').astype('int64')
+    bout_ns_per_piece = np.zeros(len(pieces), dtype='int64')
+    for bout_start, bout_end in zip(bout_starts, bout_ends):
+        overlap = np.minimum(bout_end, piece_ends) - np.maximum(bout_start, piece_starts)
+        bout_ns_per_piece += np.clip(overlap, 0, None)
+    bout_secs_per_piece = pd.Series(bout_ns_per_piece / 1e9, index=pieces.index)
+    return 100 * (bout_secs_per_piece / pieces['recorded_secs'])
+
+def get_ai_per_piece(valid_df, pieces, index_time_block_in_secs=5):
+    """Percentage of each piece's recorded 5-s blocks that contain at least one call."""
+    if valid_df.empty:
+        return pd.Series(0.0, index=pieces.index)
+    calls_per_block = valid_df.resample(f'{index_time_block_in_secs}s', on='ref_time')['ref_time'].count()
+    blocks_with_calls = calls_per_block[calls_per_block > 0].index
+    blocks_per_piece = assign_times_to_pieces(blocks_with_calls, pieces).value_counts()
+    blocks_per_piece = blocks_per_piece.reindex(pieces.index, fill_value=0)
+    return 100 * (blocks_per_piece / (pieces['recorded_secs'] / index_time_block_in_secs))
+
 def construct_activity_arr(cfg, data_params, save=True):
     """
     Constructs DataFrames corresponding to different important ways of storing activity for a deployment session.
@@ -651,13 +726,21 @@ def construct_activity_arr(cfg, data_params, save=True):
     csv_tag = cfg["csv_filename"].split('__')[-1]
     file_tag = f'DETTHRESH0p{int(100*data_params["detection_threshold_for_activity"])}_SNR{data_params["SNR_threshold_for_activity"]}dB'
     ref_datetimes = pd.to_datetime(data_params['ref_audio_files'], format="%Y%m%d_%H%M%S", exact=False)
-    activity_datetimes_for_file = ref_datetimes.tz_localize('UTC')
     good_datetimes = pd.to_datetime(data_params['good_audio_files'], format="%Y%m%d_%H%M%S", exact=False)
-    nodets = 0
+
+    # One row per piece of each recorded file (split at the plot's 30-min bins), normalized by its recorded seconds.
+    # Pieces of files with errors stay NaN (drawn red); pieces of good files with no calls are 0.
+    pieces = get_recording_pieces(ref_datetimes, cfg['duration'], data_params.get('resample_in_min', 30))
+    good_piece_mask = pieces['file_start'].isin(good_datetimes).values
+    activity_datetimes_for_pieces = pieces.index.tz_localize('UTC')
+
+    def to_activity_arr(values_per_piece, column_name):
+        values = values_per_piece.where(good_piece_mask)
+        activity_arr = pd.DataFrame({"date_and_time_UTC": activity_datetimes_for_pieces, column_name: values.values})
+        return activity_arr.set_index("date_and_time_UTC")
 
     rawdets = pd.read_csv(find_detections_file(data_params["output_dir"], cfg["csv_filename"]))
     dets = rawdets[(rawdets['det_prob']>=data_params['detection_threshold_for_activity'])&(rawdets['SNR']>=data_params['SNR_threshold_for_activity'])].copy()
-    dets['ref_time'] = pd.to_datetime(dets['input_file'], format="%Y%m%d_%H%M%S", exact=False)
     activity_callrate_arr = pd.DataFrame()
     activity_btp_arr = pd.DataFrame()
     activity_ai_arr = pd.DataFrame()
@@ -666,28 +749,15 @@ def construct_activity_arr(cfg, data_params, save=True):
             freq_group_df = dets.loc[dets['KMEANS_CLASSES']==group].copy()
         else:
             freq_group_df = dets.copy()
-        callrate_per_file = get_callrate_per_file_from_freq_group_df(freq_group_df, cfg)
-        actvt_group_callrate = callrate_per_file.reindex(good_datetimes, fill_value=nodets).reindex(ref_datetimes, fill_value=np.NaN)
-        actvt_group_callrate_arr = pd.DataFrame(list(zip(activity_datetimes_for_file, actvt_group_callrate)), columns=["date_and_time_UTC", f"{group}callrate"])
-        actvt_group_callrate_arr = actvt_group_callrate_arr.set_index("date_and_time_UTC")
-        activity_callrate_arr = pd.concat([activity_callrate_arr, actvt_group_callrate_arr], axis=1)
+        callrate_per_piece = get_callrate_per_piece(freq_group_df, pieces)
+        activity_callrate_arr = pd.concat([activity_callrate_arr, to_activity_arr(callrate_per_piece, f"{group}callrate")], axis=1)
 
         valid_df = prepare_and_threshold_dets_for_activity(freq_group_df, data_params)
-        btp_per_file = get_btp_per_file_from_freq_group_df(valid_df, data_params, cfg)
-        actvt_group_btp = btp_per_file.reindex(good_datetimes, fill_value=nodets).reindex(ref_datetimes, fill_value=np.NaN)
-        actvt_group_btp_arr = pd.DataFrame(list(zip(activity_datetimes_for_file, actvt_group_btp)), columns=["date_and_time_UTC", f"{group}bout_time_percentage"])
-        actvt_group_btp_arr = actvt_group_btp_arr.set_index("date_and_time_UTC")
-        activity_btp_arr = pd.concat([activity_btp_arr, actvt_group_btp_arr], axis=1)
+        btp_per_piece = get_btp_per_piece(valid_df, data_params, pieces)
+        activity_btp_arr = pd.concat([activity_btp_arr, to_activity_arr(btp_per_piece, f"{group}bout_time_percentage")], axis=1)
 
-        data_params['index_time_block_in_secs'] = 5
-        data_params['cycle_length'] = '30'
-        data_params["time_on_in_secs"] = cfg['duration']
-        num_blocks_presence = get_ai_per_file_from_freq_group_df(valid_df, data_params)
-        activity_index_per_interval = get_activity_index_per_time_on_index(num_blocks_presence, data_params)
-        actvt_group_ai = activity_index_per_interval.reindex(good_datetimes, fill_value=nodets).reindex(ref_datetimes, fill_value=np.NaN)
-        actvt_group_ai_arr = pd.DataFrame(list(zip(activity_datetimes_for_file, actvt_group_ai)), columns=["date_and_time_UTC", f"{group}activity_index"])
-        actvt_group_ai_arr = actvt_group_ai_arr.set_index("date_and_time_UTC")
-        activity_ai_arr = pd.concat([activity_ai_arr, actvt_group_ai_arr], axis=1)
+        ai_per_piece = get_ai_per_piece(valid_df, pieces)
+        activity_ai_arr = pd.concat([activity_ai_arr, to_activity_arr(ai_per_piece, f"{group}activity_index")], axis=1)
 
     if save:
         activity_callrate_arr.to_csv(f"{data_params['output_dir']}/CALLRATE__{csv_tag}_{file_tag}.csv")
