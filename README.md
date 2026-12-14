@@ -61,6 +61,7 @@ The weekly run indexes the drive and then runs detection and plotting for every 
    ```
    - The script first runs `src/file_dealer.py` on the drive. It only reads new recordings, so this step is quick once the drive has been indexed before.
    - It then runs `src/batdt2_pipeline.py` with `--run_model --generate_fig --csv` for each SD card/site line, one after another. If any step fails, the remaining steps are not run.
+   - Each unit's ON/OFF schedule is read from the field records and checked against its `CONFIG.TXT` (see `cycle_length` and `duration` below).
    - The records file name is taken from the drive name (e.g. `/mnt/ubna_data_09` uses `output_dir/ubna_data_09_collected_audio_records.csv`).
    - Add `--skip-file-dealer` (before `recovery.txt`) to skip indexing, e.g. when re-running a recovery whose files are already indexed.
    - Follow progress with `tail -f detection_pipeline.log`.
@@ -83,6 +84,8 @@ The sections below describe the individual commands that the script runs.
    - `site` is used to assign the location. This is optional and if not provided, the code will use the field_records to find the corresponding location. If the field records do not have this information, then the `sd_unit` argument will be used and "(Site not found in field records)" will be the location name in plots.
    - `recording_start` and `recording_end` is used as part of a `between_time()` operation to select the time span per night that data is processed. To include all 24hrs, we have set it as '0:00' and '23:59' (24:00 is not valid). For a separate project, I used '0:00' and '16:00' and only that time span per night was selected to be processed which sped up the pipeline.
    - `cycle_length` and `duration` are used to place constraints on the file duration of "good" files. These are also used to scale the number of detections. If 10 calls were detected in 5 minutes of a 10-min cycle. Then this is scaled to 20 calls in 10-min.
+   - `cycle_length` and `duration` are optional for `--recover_folder`/`--sd_unit` runs. If they are not given, `duration` is the `ON (secs)` and `cycle_length` is `ON (secs)` + `OFF (secs)` from the field records (`../ubna-field/field_records/ubna_YYYY.csv`) for that recovery and SD card, checked against the `Recording duration (s)` and `Sleep duration (s)` in the SD card's `CONFIG.TXT`. The pipeline stops with a message if the two disagree or neither has a schedule; pass both arguments to override. The weekly script does not pass them, so units with other schedules (e.g. 50 min ON / 10 min OFF) are handled automatically.
+   - Activity (call rate, bout time %, activity index) is normalized by the seconds actually recorded in each 30-min bin of the plots, so it is comparable across ON/OFF schedules.
    - `output_directory` is where a `[SD_NUM|LOCATION]` folder is created and the output `detections.csv`, `activity__*.csv` and `activity__*.png` files are saved under the created folder.
    - `--run_model` runs the detections to create the output `detections.csv` file.
    - `--generate_fig` creates the intermediate and final data formats to visualize activity.
