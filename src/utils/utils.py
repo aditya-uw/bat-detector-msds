@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 
 # Publically accessible dumping ground for stuff that doesn't fit anywhere else
@@ -33,7 +34,7 @@ def convert_df_ravenpro(df: pd.DataFrame):
         "event": "Annotation",
     }, inplace=True)
 
-    ravenpro_df["Selection"] = pd.Series(range(1, df.shape[0]))
+    ravenpro_df["Selection"] = np.arange(0, df.shape[0]).astype('int') + 1
     ravenpro_df["View"] = "Waveform 1"
     ravenpro_df["Channel"] = "1"
 

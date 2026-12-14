@@ -14,17 +14,20 @@ from pathlib import Path
 from torch import multiprocessing
 import torch
 
-import exiftool
 import suncalc
 from sklearn.cluster import KMeans
 import scipy
 
 from models.bat_call_detector.model_detector import BatCallDetector
-from pipeline import pipeline
-from utils.utils import gen_empty_df, convert_df_ravenpro
+from utils.utils import convert_df_ravenpro
 
 import bout.assembly as bt
-import bout.clustering as clstr
+
+# BatDetect2 settings used when generating detections (bd2__*.csv). Detections below this probability are not saved.
+# Separate from the activity/plot thresholds (0.35 / 0.5 and SNR 3 / 7 dB) in run_pipeline_for_session_with_df.
+DETECTION_THRESHOLD = 0.30
+# Seconds of audio BatDetect2 processes at a time within each 30 s segment
+DETECTOR_CHUNK_SIZE = 2
 
 SEATTLE_LATITUDE = 47.655181
 SEATTLE_LONGITUDE = -122.293123
@@ -91,63 +94,26 @@ def get_sd_card_folder(sd_unit):
 
 def generate_segments_parallel(package_to_chunk):
     """
-    Segments audio file into clips of duration length and saves them to output/tmp folder.
-    Allows detection model to be run on segments instead of entire file as recommended.
-    These segments will be deleted from the output/tmp folder after detections have been generated.
+    Pool-friendly wrapper around `generate_segments` (pool workers take a single argument).
 
     Parameters
     ------------
-    audio_file : `pathlib.Path`
-        - The path to an audio_file from the input directory provided in the command line
-    output_dir : `pathlib.Path`
-        - The path to the tmp folder that saves all of our segments.
-    start_time : `float`
-        - The time at which the segments will start being generated from within the audio file
-    duration : `float`
-        - The duration of all segments generated from the audio file.
+    package_to_chunk : `dict`
+        - audio_file (`pathlib.Path`), tmp_dir (`pathlib.Path`), start_time (`float`), segment_duration (`float`).
+        - Passed to `generate_segments` as audio_file, output_dir, start_time and duration.
 
     Returns
     ------------
     output_files : `List`
-        - The path (a str) to each generated segment of the given audio file will be stored in this list.
-        - The offset of each generated segment of the given audio file will be stored in this list.
-        - Both items are stored in a dict{} for each generated segment.
+        - Same as `generate_segments`: one dict per segment with input_filepath, audio_file and offset.
     """
 
-    output_files = []
-    ip_audio = sf.SoundFile(package_to_chunk['audio_file'])
-
-    sampling_rate = ip_audio.samplerate
-    # Convert to sampled units
-    ip_start = int(package_to_chunk['start_time'] * sampling_rate)
-    ip_duration = int(package_to_chunk['segment_duration'] * sampling_rate)
-    ip_end = ip_audio.frames
-
-    # for the length of the duration, process the audio into duration length clips
-    for sub_start in range(ip_start, ip_end, ip_duration):
-        sub_end = np.minimum(sub_start + ip_duration, ip_end)
-
-        # For file names, convert back to seconds 
-        op_file = package_to_chunk['audio_file'].name.replace(" ", "_")
-        start_seconds =  sub_start / sampling_rate
-        end_seconds =  sub_end / sampling_rate
-        op_file_en = "__{:.2f}".format(start_seconds) + "_" + "{:.2f}".format(end_seconds)
-        op_file = op_file[:-4] + op_file_en + ".wav"
-        
-        op_path = package_to_chunk['tmp_dir'] / op_file
-        output_files.append({
-            "input_filepath": package_to_chunk['audio_file'],
-            "audio_file": op_path, 
-            "offset":  package_to_chunk['start_time'] + (sub_start/sampling_rate),
-        })
-        
-        if (not(op_path.exists())):
-            sub_length = sub_end - sub_start
-            ip_audio.seek(sub_start)
-            op_audio = ip_audio.read(sub_length)
-            sf.write(op_path, op_audio, sampling_rate, subtype='PCM_16')
-    
-    return output_files 
+    return generate_segments(
+        audio_file=package_to_chunk['audio_file'],
+        output_dir=package_to_chunk['tmp_dir'],
+        start_time=package_to_chunk['start_time'],
+        duration=package_to_chunk['segment_duration'],
+    )
 
 def generate_segments(audio_file: Path, output_dir: Path, start_time: float, duration: float):
     """
@@ -174,39 +140,40 @@ def generate_segments(audio_file: Path, output_dir: Path, start_time: float, dur
         - Both items are stored in a dict{} for each generated segment.
     """
     
-    ip_audio = sf.SoundFile(audio_file)
+    # Close the WAV file as soon as all segments are written
+    with sf.SoundFile(audio_file) as ip_audio:
 
-    sampling_rate = ip_audio.samplerate
-    # Convert to sampled units
-    ip_start = int(start_time * sampling_rate)
-    ip_duration = int(duration * sampling_rate)
-    ip_end = ip_audio.frames
+        sampling_rate = ip_audio.samplerate
+        # Convert to sampled units
+        ip_start = int(start_time * sampling_rate)
+        ip_duration = int(duration * sampling_rate)
+        ip_end = ip_audio.frames
 
-    output_files = []
+        output_files = []
 
-    # for the length of the duration, process the audio into duration length clips
-    for sub_start in range(ip_start, ip_end, ip_duration):
-        sub_end = np.minimum(sub_start + ip_duration, ip_end)
+        # for the length of the duration, process the audio into duration length clips
+        for sub_start in range(ip_start, ip_end, ip_duration):
+            sub_end = np.minimum(sub_start + ip_duration, ip_end)
 
-        # For file names, convert back to seconds 
-        op_file = audio_file.name.replace(" ", "_")
-        start_seconds =  sub_start / sampling_rate
-        end_seconds =  sub_end / sampling_rate
-        op_file_en = "__{:.2f}".format(start_seconds) + "_" + "{:.2f}".format(end_seconds)
-        op_file = op_file[:-4] + op_file_en + ".wav"
+            # For file names, convert back to seconds 
+            op_file = audio_file.name.replace(" ", "_")
+            start_seconds =  sub_start / sampling_rate
+            end_seconds =  sub_end / sampling_rate
+            op_file_en = "__{:.2f}".format(start_seconds) + "_" + "{:.2f}".format(end_seconds)
+            op_file = op_file[:-4] + op_file_en + ".wav"
         
-        op_path = output_dir / op_file
-        output_files.append({
-            "input_filepath": audio_file,
-            "audio_file": op_path, 
-            "offset":  start_time + (sub_start/sampling_rate),
-        })
+            op_path = output_dir / op_file
+            output_files.append({
+                "input_filepath": audio_file,
+                "audio_file": op_path, 
+                "offset":  start_time + (sub_start/sampling_rate),
+            })
         
-        if (not(op_path.exists())):
-            sub_length = sub_end - sub_start
-            ip_audio.seek(sub_start)
-            op_audio = ip_audio.read(sub_length)
-            sf.write(op_path, op_audio, sampling_rate, subtype='PCM_16')
+            if (not(op_path.exists())):
+                sub_length = sub_end - sub_start
+                ip_audio.seek(sub_start)
+                op_audio = ip_audio.read(sub_length)
+                sf.write(op_path, op_audio, sampling_rate, subtype='PCM_16')
 
     return output_files 
 
@@ -273,7 +240,9 @@ def get_section_of_call_in_file(detection, audio_file):
     fs = audio_file.samplerate
 
     call_dur = (detection['end_time'] - detection['start_time'])
-    pad = min(min(detection['start_time'] - call_dur, 1795 - detection['end_time']), 0.006) / 3
+    # Clamp padding to the length of the audio being read (a 30 s segment), so the window never runs past its end
+    audio_duration = audio_file.frames / fs
+    pad = min(min(detection['start_time'] - call_dur, audio_duration - detection['end_time']), 0.006) / 3
     start = detection['start_time'] - call_dur - (3*pad)
     duration = (2 * call_dur) + (4*pad)
 
@@ -362,13 +331,23 @@ def gather_features_of_interest(dets, kmean_welch, audio_file):
 
     return features_of_interest
 
+KMEANS_TRAINING_CSV = Path(__file__).parent / '..' / 'kmeans_training_set' / '2022_all_locations_top1_inbouts_welch_signals.csv'
+_KMEANS_WELCH_MODEL = None
+
+def get_kmeans_welch_model():
+    """
+    Returns the LF/HF k-means model fit on the 2022 Welch PSD training set.
+    The model is fit once per process on first use and reused afterwards; refitting for every
+    30 s segment used to cost ~3 s per segment. Same data and random_state, so results are unchanged.
+    """
+    global _KMEANS_WELCH_MODEL
+    if _KMEANS_WELCH_MODEL is None:
+        welch_data = pd.read_csv(KMEANS_TRAINING_CSV, index_col=0, low_memory=False)
+        _KMEANS_WELCH_MODEL = KMeans(n_clusters=2, n_init=10, random_state=1).fit(welch_data.values)
+    return _KMEANS_WELCH_MODEL
+
 def open_and_get_call_info(audio_file, dets):
-    welch_key = 'all_locations'
-    output_dir = Path(f'{Path(__file__).parent}/../kmeans_training_set')
-    output_file_type = 'top1_inbouts_welch_signals'
-    welch_data = pd.read_csv(output_dir / f'2022_{welch_key}_{output_file_type}.csv', index_col=0, low_memory=False)
-    k = 2
-    kmean_welch = KMeans(n_clusters=k, n_init=10, random_state=1).fit(welch_data.values)
+    kmean_welch = get_kmeans_welch_model()
 
     features_of_interest = gather_features_of_interest(dets, kmean_welch, audio_file)
 
@@ -383,9 +362,36 @@ def open_and_get_call_info(audio_file, dets):
 
 def classify_calls_from_file(bd2_predictions, data_params):
     file_path = Path(data_params['audio_file'])
-    audio_file = sf.SoundFile(file_path)
-    call_signals, dets = open_and_get_call_info(audio_file, bd2_predictions.copy())
+    # Close the segment file once SNR / Welch features have been computed
+    with sf.SoundFile(file_path) as audio_file:
+        call_signals, dets = open_and_get_call_info(audio_file, bd2_predictions.copy())
     return dets
+
+def _correct_annotation_offsets(annotations_df, input_file, actual_start_time):
+    """Shift segment-relative detection times to file-relative times and record the original file."""
+    annotations_df['start_time'] = annotations_df['start_time'] + actual_start_time
+    annotations_df['end_time'] = annotations_df['end_time'] + actual_start_time
+    annotations_df['input_file'] = input_file
+    return annotations_df
+
+def filter_calls_by_median_peak_frequency(bd_dets):
+    """
+    Keeps calls whose peak frequency is close to the file's median for their k-means class.
+    LF calls: within 7 kHz of the median LF peak frequency. HF calls: above the median HF peak frequency minus 7 kHz.
+    Used by both run_models (serial) and apply_models (pool).
+    """
+    median_peak_HF_freq = bd_dets[bd_dets['KMEANS_CLASSES']=='HF']['peak_frequency'].median()
+    median_peak_LF_freq = bd_dets[bd_dets['KMEANS_CLASSES']=='LF']['peak_frequency'].median()
+    print(f'Median LF frequency in File: {median_peak_LF_freq}')
+    print(f'Median HF frequency in File: {median_peak_HF_freq}')
+    lf_inds = (bd_dets['peak_frequency']<median_peak_LF_freq+7000)&(bd_dets['peak_frequency']>median_peak_LF_freq-7000)
+    hf_inds = (bd_dets['peak_frequency']>median_peak_HF_freq-7000)
+
+    lf_dets = bd_dets[lf_inds&(bd_dets['KMEANS_CLASSES']=='LF')]
+    hf_dets = bd_dets[hf_inds&(bd_dets['KMEANS_CLASSES']=='HF')]
+
+    all_dets = pd.concat([hf_dets, lf_dets]).sort_index()
+    return all_dets
 
 def run_models(file_mappings):
     """
@@ -410,25 +416,14 @@ def run_models(file_mappings):
         cur_seg = file_mappings[i]
         bd_annotations_df = cur_seg['model']._run_batdetect(cur_seg['audio_seg']['audio_file'])
         bd_preds_classed = classify_calls_from_file(bd_annotations_df, cur_seg['audio_seg'])
-        bd_offsetted = pipeline._correct_annotation_offsets(
+        bd_offsetted = _correct_annotation_offsets(
                 bd_preds_classed,
                 cur_seg['original_file_name'],
                 cur_seg['audio_seg']['offset']
             )
         bd_dets = pd.concat([bd_dets, bd_offsetted])
 
-    median_peak_HF_freq = bd_dets[bd_dets['KMEANS_CLASSES']=='HF']['peak_frequency'].median()
-    median_peak_LF_freq = bd_dets[bd_dets['KMEANS_CLASSES']=='LF']['peak_frequency'].median()
-    print(f'Median LF frequency in File: {median_peak_LF_freq}')
-    print(f'Median HF frequency in File: {median_peak_HF_freq}')
-    lf_inds = (bd_dets['peak_frequency']<median_peak_LF_freq+7000)&(bd_dets['peak_frequency']>median_peak_LF_freq-7000)
-    hf_inds = (bd_dets['peak_frequency']>median_peak_HF_freq-7000)
-
-    lf_dets = bd_dets[lf_inds&(bd_dets['KMEANS_CLASSES']=='LF')]
-    hf_dets = bd_dets[hf_inds&(bd_dets['KMEANS_CLASSES']=='HF')]
-
-    all_dets = pd.concat([hf_dets, lf_dets]).sort_index()
-    return all_dets
+    return filter_calls_by_median_peak_frequency(bd_dets)
 
 def apply_models(file_path_mappings, cfg):
     """
@@ -452,29 +447,17 @@ def apply_models(file_path_mappings, cfg):
     """
 
     torch.set_num_threads(1)
-    process_pool = multiprocessing.Pool(cfg['num_processes'])
+    # Results are collected inside the block; workers are shut down when detection finishes
+    with multiprocessing.Pool(cfg['num_processes']) as process_pool:
+        bd_dets = tqdm(
+                process_pool.imap(apply_model, file_path_mappings, chunksize=1),
+                desc=f"Applying BatDetect2",
+                total=len(file_path_mappings),
+            )
 
-    bd_dets = tqdm(
-            process_pool.imap(apply_model, file_path_mappings, chunksize=1), 
-            desc=f"Applying BatDetect2",
-            total=len(file_path_mappings),
-        )
-    
-    bd_preds = gen_empty_df() 
-    bd_preds = pd.concat(bd_dets, ignore_index=True)
+        bd_preds = pd.concat(bd_dets, ignore_index=True)
 
-    median_peak_HF_freq = bd_preds[bd_preds['KMEANS_CLASSES']=='HF']['peak_frequency'].median()
-    median_peak_LF_freq = bd_preds[bd_preds['KMEANS_CLASSES']=='LF']['peak_frequency'].median()
-    print(f'Median LF frequency in File: {median_peak_LF_freq}')
-    print(f'Median HF frequency in File: {median_peak_HF_freq}')
-    lf_inds = (bd_preds['peak_frequency']<median_peak_LF_freq+7000)&(bd_preds['peak_frequency']>median_peak_LF_freq-7000)
-    hf_inds = (bd_preds['peak_frequency']>median_peak_HF_freq-7000)
-
-    lf_dets = bd_preds[lf_inds&(bd_preds['KMEANS_CLASSES']=='LF')]
-    hf_dets = bd_preds[hf_inds&(bd_preds['KMEANS_CLASSES']=='HF')]
-
-    all_dets = pd.concat([hf_dets, lf_dets]).sort_index()
-    return all_dets
+    return filter_calls_by_median_peak_frequency(bd_preds)
 
 def apply_model(file_mapping):
     """
@@ -496,7 +479,7 @@ def apply_model(file_mapping):
 
     bd_dets = file_mapping['model']._run_batdetect(file_mapping['audio_seg']['audio_file'])
     bd_preds_classed = classify_calls_from_file(bd_dets, file_mapping['audio_seg'])
-    corrected_bd_dets = pipeline._correct_annotation_offsets(
+    corrected_bd_dets = _correct_annotation_offsets(
                                                             bd_preds_classed,
                                                             file_mapping['original_file_name'],
                                                             file_mapping['audio_seg']['offset']
@@ -506,10 +489,11 @@ def apply_model(file_mapping):
 
 def _save_predictions(annotation_df, output_dir, cfg):
     """
-    Saves a dataframe to the format that user desires: ravenpro .txt or .csv
+    Saves a dataframe to the format that user desires: ravenpro .txt or gzipped .csv.gz
+    (gzipped to keep detection files well under GitHub's 100 MiB per-file limit)
     """
-        
-    extension = ".csv"
+
+    extension = ".csv.gz"
     sep = ","
 
     if not cfg["should_csv"]:
@@ -523,28 +507,29 @@ def _save_predictions(annotation_df, output_dir, cfg):
     annotation_df.to_csv(csv_path, sep=sep, index=False)
     return csv_path
 
-def convert_df_ravenpro(df: pd.DataFrame):
+def find_detections_file(output_dir, csv_filename):
     """
-    Converts a dataframe to the format used by RavenPro
+    Returns the path to a saved detections file: the gzipped .csv.gz (current format) if it exists,
+    otherwise the legacy uncompressed .csv. Returns None if neither exists.
     """
+    for extension in ('.csv.gz', '.csv'):
+        path = Path(output_dir) / f"{csv_filename}{extension}"
+        if path.is_file():
+            return path
+    return None
 
-    ravenpro_df = df.copy()
+def read_site_detections(selection_of_dates, site):
+    """
+    Reads and concatenates every bd2__ detections file for a site across the matching recover folders.
+    Accepts both legacy .csv files and gzipped .csv.gz files (pandas infers compression per file;
+    dask cannot mix the two in one read).
+    """
+    output_root = Path(__file__).parent / '..' / 'output_dir'
+    detection_files = sorted(output_root.glob(f"{selection_of_dates}*/{site}/bd2__*.csv"))
+    detection_files += sorted(output_root.glob(f"{selection_of_dates}*/{site}/bd2__*.csv.gz"))
+    return pd.concat([pd.read_csv(path) for path in detection_files], ignore_index=True)
 
-    ravenpro_df.rename(columns={
-        "start_time": "Begin Time (s)",
-        "end_time": "End Time (s)",
-        "low_freq": "Low Freq (Hz)",
-        "high_freq": "High Freq (Hz)",
-        "event": "Annotation",
-    }, inplace=True)
-
-    ravenpro_df["Selection"] = np.arange(0, df.shape[0]).astype('int') + 1
-    ravenpro_df["View"] = "Waveform 1"
-    ravenpro_df["Channel"] = "1"
-
-    return ravenpro_df
-
-def get_bout_params_from_location(raw_bd2_df,  data_params):
+def prepare_dets_and_get_bout_params(raw_bd2_df,  data_params):
     raw_bd2_df = raw_bd2_df[(raw_bd2_df['det_prob']>=data_params['detection_threshold_for_activity'])&(raw_bd2_df['SNR']>=data_params['SNR_threshold_for_activity'])]
     raw_bd2_df = raw_bd2_df.rename(columns={'KMEANS_CLASSES': 'freq_group'})
     file_dts = pd.to_datetime(raw_bd2_df['input_file'], format='%Y%m%d_%H%M%S', exact=False)
@@ -592,12 +577,25 @@ def get_callrate_per_file_from_freq_group_df(freq_group_df, cfg):
 
     return callrate_per_file
 
+def get_site_bout_params(data_params):
+    """
+    Returns the site's bout criteria (BCIs) at the current detection/SNR thresholds.
+    The site's detections are read once per run and the criteria are fit once per threshold/SNR combination,
+    then reused for every frequency group (they used to be re-read and refit for each of the 12 group/threshold calls).
+    """
+    if data_params.get('all_site_bd2_df') is None:
+        data_params['all_site_bd2_df'] = read_site_detections(data_params['cur_selection_of_dates'], data_params['site'])
+    thresholds = (data_params['detection_threshold_for_activity'], data_params['SNR_threshold_for_activity'])
+    bout_params_by_thresholds = data_params.setdefault('bout_params_by_thresholds', dict())
+    if thresholds not in bout_params_by_thresholds:
+        bout_params_by_thresholds[thresholds] = prepare_dets_and_get_bout_params(data_params['all_site_bd2_df'], data_params)
+    return bout_params_by_thresholds[thresholds]
+
 def get_btp_per_file_from_freq_group_df(valid_df, data_params, cfg):
     empty_btp = pd.Series(dtype=float, index=pd.DatetimeIndex([], name="ref_time"))
     if valid_df.empty:
         return empty_btp
-    all_site_bd2_df = dd.read_csv(f"{Path(__file__).parent}/../output_dir/{data_params['cur_selection_of_dates']}*/{data_params['site']}/bd2__*.csv").compute()
-    bout_params = get_bout_params_from_location(all_site_bd2_df, data_params)
+    bout_params = get_site_bout_params(data_params)
     batdetect2_preds_with_bouttags = bt.classify_bouts_in_detector_preds_for_freqgroups(valid_df, bout_params)
     bout_metrics = bt.construct_bout_metrics_from_location_df_for_freqgroups(batdetect2_preds_with_bouttags)
     if bout_metrics.empty:
@@ -657,7 +655,7 @@ def construct_activity_arr(cfg, data_params, save=True):
     good_datetimes = pd.to_datetime(data_params['good_audio_files'], format="%Y%m%d_%H%M%S", exact=False)
     nodets = 0
 
-    rawdets = pd.read_csv(f'{data_params["output_dir"]}/{cfg["csv_filename"]}.csv')
+    rawdets = pd.read_csv(find_detections_file(data_params["output_dir"], cfg["csv_filename"]))
     dets = rawdets[(rawdets['det_prob']>=data_params['detection_threshold_for_activity'])&(rawdets['SNR']>=data_params['SNR_threshold_for_activity'])].copy()
     dets['ref_time'] = pd.to_datetime(dets['input_file'], format="%Y%m%d_%H%M%S", exact=False)
     activity_callrate_arr = pd.DataFrame()
@@ -886,10 +884,12 @@ def plot_cumulative_activity(activity_df, data_params, group, save=True, plot_in
     plt.figure(figsize=(len(plot_dates)/4, len(plot_times)/4))
     plt.title(f"{plot_title}Activity ({data_params['METRIC_TAG']}) from {data_params['site']}", loc='center', y=1.05, fontsize=(4)*len(plot_dates)**0.5)
     plt.plot(np.arange(0, len(plot_dates)), ((sunset_seconds_from_midnight / (30*60)) % len(plot_times)) - 0.5, 
-            color='white', linewidth=5, linestyle='dashed', label=f'Time of Sunset (Recent: {recent_sunset} PST)')
-    plt.axhline(y=14-0.5, linewidth=5, linestyle='dashed', color='white', label='Midnight 0:00 PST')
+            color='white', linewidth=5, linestyle='dashed', label=f'Time of Sunset (Recent: {recent_sunset} Pacific)')
+    # Rows are 30 min bins from 00:00 UTC; row 16 = 08:00 UTC = midnight PST (UTC-8). One line for the whole year,
+    # so during daylight time (PDT) it falls at 01:00 local clock time.
+    plt.axhline(y=16-0.5, linewidth=5, linestyle='dashed', color='white', label='Midnight 0:00 PST (08:00 UTC)')
     plt.plot(np.arange(0, len(plot_dates)), ((sunrise_seconds_from_midnight / (30*60)) % len(plot_times)) - 0.5, 
-            color='white', linewidth=5, linestyle='dashed', label=f'Time of Sunrise (Recent: {recent_sunrise} PST)')
+            color='white', linewidth=5, linestyle='dashed', label=f'Time of Sunrise (Recent: {recent_sunrise} Pacific)')
     if data_params['METRIC_TAG']=='CR':
         plt.imshow(plot_df, cmap=cmap, norm=colors.LogNorm(vmin=1e-1, vmax=data_params['UPPER_LIM']))
     else:
@@ -945,7 +945,8 @@ def run_pipeline_on_file(file, cfg):
         segmented_file_paths = generate_segmented_paths([file], cfg)
         file_path_mappings = initialize_mappings(segmented_file_paths, cfg)
         bd_preds = run_models(file_path_mappings)
-        if cfg['save']:
+        # The command line never sets 'save', so save by default; notebooks can set cfg['save'] = False
+        if cfg.get('save', True):
             _save_predictions(bd_preds, cfg['output_dir'], cfg)
         delete_segments(segmented_file_paths)
 
@@ -966,7 +967,7 @@ def run_pipeline_for_individual_files_with_df(cfg):
     if (cfg['run_model']):
         for file in data_params['good_audio_files']:
             cfg["csv_filename"] = f"bd2__{data_params['site'].split()[0]}_{file.name.split('.')[0]}"
-            if cfg['skip_existing'] & (data_params['output_dir'] / f"{cfg['csv_filename']}.csv").is_file():
+            if cfg['skip_existing'] and find_detections_file(data_params['output_dir'], cfg['csv_filename']) is not None:
                 print(f'Detections for this {file.name} have already been generated!')
             else:
                 print(f"Generating detections for {file.name}")
@@ -1066,10 +1067,11 @@ def run_pipeline_for_session_with_df(cfg):
         else:
             torch.set_num_threads(1)
             ctx = multiprocessing.get_context("spawn")
-            pool = ctx.Pool(processes=cfg["num_processes"])
-            segmented_file_paths = (tqdm(pool.imap(generate_segments_parallel, packages_to_chunk, chunksize=1), 
-                            desc=f"Segmenting Files", total=len(packages_to_chunk),))
-            segmented_file_paths = np.concatenate(list(segmented_file_paths))
+            # Results are collected inside the block; segmentation workers exit before detection starts
+            with ctx.Pool(processes=cfg["num_processes"]) as pool:
+                segmented_file_paths = (tqdm(pool.imap(generate_segments_parallel, packages_to_chunk, chunksize=1),
+                                desc=f"Segmenting Files", total=len(packages_to_chunk),))
+                segmented_file_paths = np.concatenate(list(segmented_file_paths))
         file_path_mappings = initialize_mappings(segmented_file_paths, cfg)
         if (cfg["num_processes"] <= 1):
             bd_preds = run_models(file_path_mappings)
@@ -1097,8 +1099,8 @@ def run_pipeline_for_session_with_df(cfg):
                         activity_df = shape_activity_array_into_grid(cfg, data_params, group)
                         plot_activity_grid(activity_df, cfg, data_params, group, save=True)
                         if data_params["site"] != "(Site not found in Field Records)":
-                            year = '2026'
-                            data_params['selection_of_dates'] = f'recover-{year}*'
+                            # Same year as this recovery; handles both recover-YYYY* and archived recover-YYYY_detections/recover-YYYY*
+                            data_params['selection_of_dates'] = f"{data_params['cur_selection_of_dates']}*"
                             cumulative_activity_df = construct_cumulative_activity(data_params, cfg, group)
                             data_params['show_PST'] = False
                             data_params['UPPER_LIM'] = cfg['UPPER_LIM']
@@ -1119,7 +1121,10 @@ def get_params_relevant_to_data(cfg, data_drive_num=9):
     data_params["audiomoth_folder"] = get_sd_card_folder(cfg['sd_unit'])
     print(f"Searching for files from {cfg['recover_folder']} and {data_params['audiomoth_folder']}")
 
-    cur_data_records = dd.read_csv(f'{Path(__file__).parent}/../output_dir/ubna_data_{int(data_drive_num):02d}_collected_audio_records.csv', dtype=str).compute()
+    # --records_csv (CLI) names the file_dealer.py output to use; data_drive_num is kept as a fallback for notebooks
+    records_csv = cfg.get('records_csv') or f'ubna_data_{int(data_drive_num):02d}_collected_audio_records.csv'
+    print(f"Reading recording records from output_dir/{records_csv}")
+    cur_data_records = dd.read_csv(f'{Path(__file__).parent}/../output_dir/{records_csv}', dtype=str).compute()
     if 'Unnamed: 0' in cur_data_records.columns:
         cur_data_records.drop(columns='Unnamed: 0', inplace=True)
     cur_data_records["datetime_UTC"] = pd.DatetimeIndex(cur_data_records["datetime_UTC"])
@@ -1278,6 +1283,12 @@ def parse_args():
         default="output/tmp",
     )
     parser.add_argument(
+        "--records_csv",
+        type=str,
+        help="name of the file_dealer.py records csv in output_dir for the drive being processed",
+        default="ubna_data_09_collected_audio_records.csv",
+    )
+    parser.add_argument(
         "--run_model",
         action="store_true",
         help="Do you want to run the model? As opposed to just generating the figure",
@@ -1308,19 +1319,15 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     
-    detector_args = dict()
-    detector_args['detection_threshold'] = 0.30
-    detector_args['chunk_size'] = 2
-
     cfg = dict()
     cfg["time_expansion_factor"] = 1.0
     # Offset (seconds) from the beginning of the audio file to start processing
     cfg["start_time"] = 0.0
     # Input audio is divided into segments of this duration (seconds), each processed individually
     cfg["segment_duration"] = 30.0
-    cfg["models"] = [BatCallDetector(detection_threshold=detector_args['detection_threshold'],
+    cfg["models"] = [BatCallDetector(detection_threshold=DETECTION_THRESHOLD,
                                     spec_slices=False,
-                                    chunk_size=detector_args['chunk_size'],
+                                    chunk_size=DETECTOR_CHUNK_SIZE,
                                     time_expansion_factor=1.0,
                                     quiet=False,
                                     cnn_features=True)]
@@ -1337,6 +1344,7 @@ if __name__ == "__main__":
     cfg['cycle_length'] = args['cycle_length']
     cfg["output_dir"] = Path(args["output_directory"])
     cfg["tmp_dir"] = Path(args["tmp_directory"])
+    cfg["records_csv"] = args["records_csv"]
     cfg["run_model"] = args["run_model"]
     cfg["generate_fig"] = args["generate_fig"]
     cfg["should_csv"] = args["csv"]

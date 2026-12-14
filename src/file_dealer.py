@@ -1,4 +1,5 @@
 import argparse
+import functools
 import glob
 from pathlib import Path
 
@@ -69,6 +70,20 @@ def get_file_comment(filepath):
     return "good!"
     
 
+# Columns that come from reading each file (exiftool); everything else is derived from these + field records
+EXIF_COLUMNS = ["file_metadata", "sample_rate", "audiomoth_artist_ID", "file_duration"]
+
+def load_previously_indexed_files(records_path, current_wav_files):
+    """
+    Reads file_path + the exiftool-derived columns from an existing records CSV, keeping only files
+    that are still on the drive. Lets generate_files_df skip exiftool for files it has already read.
+    """
+    previous_df = pd.read_csv(records_path, dtype=str, usecols=["file_path"] + EXIF_COLUMNS, keep_default_na=False)
+    current_paths = {str(path) for path in current_wav_files}
+    previous_df = previous_df[previous_df["file_path"].isin(current_paths)].copy()
+    previous_df["file_path"] = previous_df["file_path"].apply(Path)
+    return previous_df[["file_path"] + EXIF_COLUMNS]
+
 def generate_files_df(cfg):
 
     raw_files = Path(cfg['input_dir']).glob(pattern='recover-*/**/2*.WAV')
@@ -79,7 +94,18 @@ def generate_files_df(cfg):
 
     all_wav_files = sorted(clean_files)
     file_path_column_name = "file_path"
-    files_df = pd.DataFrame((all_wav_files), columns=[file_path_column_name])
+
+    # Incremental mode: reuse exiftool results for files already in the records CSV
+    records_path = cfg['output_dir'] / cfg["csv_name"]
+    previous_df = pd.DataFrame(columns=[file_path_column_name] + EXIF_COLUMNS)
+    if not cfg.get('full_rescan', False) and records_path.is_file():
+        previous_df = load_previously_indexed_files(records_path, all_wav_files)
+        print(f"Reusing metadata for {len(previous_df)} files already indexed in {records_path}")
+    already_indexed = {str(path) for path in previous_df[file_path_column_name]}
+    new_wav_files = [path for path in all_wav_files if str(path) not in already_indexed]
+    print(f"Reading metadata for {len(new_wav_files)} new files")
+
+    files_df = pd.DataFrame((new_wav_files), columns=[file_path_column_name])
     print(f"Created file paths column!")
     file_metadata_column_name = "file_metadata"
     files_df[file_metadata_column_name] = files_df[file_path_column_name].apply(lambda x : get_file_comment(x))
@@ -130,12 +156,19 @@ def generate_files_df(cfg):
                 comments += [error_comment]
                 durations += [error_comment]
 
-        files_df[file_metadata_column_name].loc[files_df[file_metadata_column_name] == "good!"] = comments
-        files_df["sample_rate"].loc[files_df["sample_rate"] == "good!"] = sample_rates
-        files_df["audiomoth_artist_ID"].loc[files_df["audiomoth_artist_ID"] == "good!"] = artists
-        files_df["file_duration"].loc[files_df["file_duration"] == "good!"] = durations
-    
+        files_df.loc[files_df[file_metadata_column_name] == "good!", file_metadata_column_name] = comments
+        files_df.loc[files_df["sample_rate"] == "good!", "sample_rate"] = sample_rates
+        files_df.loc[files_df["audiomoth_artist_ID"] == "good!", "audiomoth_artist_ID"] = artists
+        files_df.loc[files_df["file_duration"] == "good!", "file_duration"] = durations
+
     print(f"Updated file metadata info using Audiomoth metadata comments!")
+
+    # Combine reused + newly read files, in the same sorted-path order a full scan produces
+    if not previous_df.empty:
+        files_df = pd.concat([previous_df, files_df], ignore_index=True)
+        sort_position = {str(path): i for i, path in enumerate(all_wav_files)}
+        files_df = files_df.iloc[files_df[file_path_column_name].map(lambda path: sort_position[str(path)]).argsort()]
+        files_df = files_df.reset_index(drop=True)
     files_df.insert(2, "audiomoth_battery", files_df[file_metadata_column_name].apply(lambda x : get_file_battery(x)))
     print(f"Created Audiomoth battery column!")
     files_df.insert(2, "audiomoth_temperature", files_df[file_metadata_column_name].apply(lambda x : get_file_temperature(x)))
@@ -180,7 +213,9 @@ def generate_files_df(cfg):
 
     return files_df
 
+@functools.lru_cache(maxsize=None)
 def get_related_field_records(recover_date):
+    # Cached: called 4x per WAV file; field records are only read (filtered), never modified.
     """Gets the related field records that stores information of the provided recover-DATE folder
 
     Parameters
@@ -401,8 +436,7 @@ def get_field_records(path_to_records):
         for col in df_fr.columns:
             df_fr[col] = df_fr[col].astype(str).str.strip()
 
-        for i in range(len(df_fr["SD card #"].values)):
-            df_fr["SD card #"].values[i] = df_fr["SD card #"].values[i].zfill(3)
+        df_fr["SD card #"] = df_fr["SD card #"].str.zfill(3)
     else:
         df_fr = pd.DataFrame()
 
@@ -431,6 +465,11 @@ def parse_args():
         type=str,
         help="the name of the csv that will contain info"
     )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="re-read metadata for every file instead of only files not yet in the existing csv",
+    )
 
     return vars(parser.parse_args())
 
@@ -441,5 +480,6 @@ if __name__ == "__main__":
     cfg["output_dir"] = Path(args["output_directory"])
     cfg["input_dir"] = Path(args["input_dir"])
     cfg["csv_name"] = args["csv_name"]
+    cfg["full_rescan"] = args["full"]
 
     files_df = generate_files_df(cfg)

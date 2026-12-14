@@ -139,13 +139,14 @@ trap stop_active_process INT TERM HUP
 mount_name=${mount_path%/}
 mount_name=${mount_name##*/}
 [[ -n "$mount_name" ]] || die "cannot derive a name from input directory: $mount_path"
+records_csv="${mount_name}_collected_audio_records.csv"
 
 if [[ $skip_file_dealer == false ]]; then
     file_dealer_command=(
         python src/file_dealer.py
         "$mount_path"
         "output_dir"
-        "${mount_name}_collected_audio_records.csv"
+        "$records_csv"
     )
     run_and_wait "index recordings in $mount_path" "${file_dealer_command[@]}"
 else
@@ -163,6 +164,7 @@ for ((i = 0; i < ${#sd_units[@]}; i++)); do
         --cycle_length=600
         --duration=300
         --output_directory="output_dir/$recover_folder"
+        --records_csv="$records_csv"
         --num_processes=4
         --run_model
         --generate_fig
